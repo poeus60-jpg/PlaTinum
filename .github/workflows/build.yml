@@ -1,0 +1,500 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Файлы проекта
+        run: |
+          mkdir -p app/src/main/java/com/platinum/launcher app/src/main/res/values
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PLATINUM"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.platinum.launcher"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.platinum.launcher"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0.0"
+              }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application android:label="PLATINUM" android:theme="@style/Launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:stateNotNeeded="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="Launcher" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowShowWallpaper">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          EOF
+
+      - name: Главный экран
+        run: |
+          cat > app/src/main/java/com/platinum/launcher/MainActivity.kt <<'EOF'
+          package com.platinum.launcher
+
+          import android.app.role.RoleManager
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.TextClock
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.gestures.detectTapGestures
+          import androidx.compose.foundation.gestures.detectVerticalDragGestures
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.grid.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.ImageBitmap
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.core.graphics.drawable.toBitmap
+          import kotlin.concurrent.thread
+
+          data class App(val name: String, val id: String, val component: ComponentName,
+                         val icon: ImageBitmap, val installed: Long)
+
+          class MainActivity : ComponentActivity() {
+              private var apps by mutableStateOf(listOf<App>())
+              private var dock by mutableStateOf(listOf<String>())
+              private var drawer by mutableStateOf(false)
+              private var isDefault by mutableStateOf(false)
+              private var settings by mutableStateOf(false)
+              private val config by lazy { Config(this) }
+              private val prefs by lazy { getSharedPreferences("platinum", MODE_PRIVATE) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  dock = prefs.getString("dock", "")!!.split("|").filter { it.isNotEmpty() }
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme(primary = config.style.accent)) {
+                          if (!config.welcomed) Welcome(config::finishWelcome) else {
+                              Home()
+                              if (settings) SettingsSheet(config, ::makeDefault) { settings = false }
+                          }
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  isDefault = getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_HOME)
+                  thread {
+                      val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                      val list = packageManager.queryIntentActivities(query, 0)
+                          .filter { it.activityInfo.packageName != packageName }
+                          .map {
+                              val c = ComponentName(it.activityInfo.packageName, it.activityInfo.name)
+                              App(it.loadLabel(packageManager).toString(), c.flattenToString(), c,
+                                  it.loadIcon(packageManager).toBitmap(144, 144).asImageBitmap(),
+                                  packageManager.getPackageInfo(c.packageName, 0).firstInstallTime)
+                          }
+                          .sortedBy { it.name.lowercase() }
+                      runOnUiThread { apps = list }
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  drawer = false
+                  settings = false
+              }
+
+              private fun makeDefault() {
+                  val roles = getSystemService(RoleManager::class.java)
+                  if (roles.isRoleAvailable(RoleManager.ROLE_HOME) && !roles.isRoleHeld(RoleManager.ROLE_HOME)) {
+                      @Suppress("DEPRECATION")
+                      startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_HOME), 1)
+                  } else runCatching { startActivity(Intent(Settings.ACTION_HOME_SETTINGS)) }
+              }
+
+              private fun launch(app: App) {
+                  runCatching {
+                      startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                          .setComponent(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  }
+              }
+
+              private fun toggleDock(app: App) {
+                  val installed = dock.filter { id -> apps.any { it.id == id } }
+                  dock = if (app.id in installed) installed - app.id else (installed + app.id).takeLast(6)
+                  prefs.edit().putString("dock", dock.joinToString("|")).apply()
+              }
+
+              @OptIn(ExperimentalFoundationApi::class)
+              @Composable
+              private fun Icon(app: App, label: Boolean, modifier: Modifier = Modifier) {
+                  var menu by remember { mutableStateOf(false) }
+                  Column(modifier.combinedClickable(onClick = { launch(app) }, onLongClick = { menu = true })
+                      .padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                      Image(app.icon, app.name, Modifier.size(48.dp))
+                      if (label) Text(app.name, color = Color.White, fontSize = 12.sp, maxLines = 1,
+                          overflow = TextOverflow.Ellipsis)
+                      DropdownMenu(menu, { menu = false }) {
+                          DropdownMenuItem({ Text(if (app.id in dock) "Убрать из дока" else "В док") },
+                              { toggleDock(app); menu = false })
+                          DropdownMenuItem({ Text("Скрыть") }, { config.hide(app.id); menu = false })
+                          DropdownMenuItem({ Text("О приложении") }, {
+                              menu = false
+                              startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                  android.net.Uri.fromParts("package", app.component.packageName, null)))
+                          })
+                      }
+                  }
+              }
+
+              @Composable
+              private fun Clock(format: String, size: Float) {
+                  AndroidView(factory = {
+                      TextClock(it).apply {
+                          format12Hour = format
+                          format24Hour = format
+                          textSize = size
+                          setTextColor(android.graphics.Color.WHITE)
+                          setShadowLayer(12f, 0f, 2f, 0x80000000.toInt())
+                      }
+                  })
+              }
+
+              @Composable
+              private fun Home() {
+                  BackHandler { drawer = false }
+                  if (drawer) Drawer() else Column(
+                      Modifier.fillMaxSize().pointerInput(Unit) {
+                          detectVerticalDragGestures { _, dy -> if (dy < -20) drawer = true }
+                      }.pointerInput(Unit) {
+                          detectTapGestures(onLongPress = { settings = true })
+                      }.systemBarsPadding().padding(16.dp),
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {
+                      Spacer(Modifier.height(24.dp))
+                      Clock("HH:mm", 88f)
+                      Clock("EEEE, d MMMM", 18f)
+                      Spacer(Modifier.height(16.dp))
+                      Widgets(config)
+                      Spacer(Modifier.weight(1f))
+                      QuickControls(config)
+                      TextButton(onClick = { settings = true }) { Text("Настройки", color = config.style.accent) }
+                      if (!isDefault) Button(onClick = ::makeDefault) { Text("Сделать главным экраном") }
+                      TextButton(onClick = { drawer = true }) { Text("Все приложения", color = Color.White) }
+                      Row(Modifier.fillMaxWidth()
+                          .background(Color.White.copy(alpha = .18f), RoundedCornerShape(32.dp))
+                          .padding(8.dp).heightIn(min = 56.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                          val items = dock.mapNotNull { id -> apps.find { it.id == id } }
+                          if (items.isEmpty()) Text("Удерживайте приложение в меню, чтобы добавить сюда",
+                              color = Color.White, textAlign = TextAlign.Center, modifier = Modifier.padding(8.dp))
+                          else items.forEach { Icon(it, false, Modifier.weight(1f)) }
+                      }
+                  }
+              }
+
+              @Composable
+              private fun Drawer() {
+                  var search by remember { mutableStateOf("") }
+                  Column(Modifier.fillMaxSize().background(config.style.panel).systemBarsPadding().padding(12.dp)) {
+                      OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(),
+                          placeholder = { Text("Поиск приложений") }, singleLine = true,
+                          shape = RoundedCornerShape(28.dp))
+                      LazyVerticalGrid(GridCells.Fixed(config.columns), Modifier.padding(top = 12.dp),
+                          verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                          val shown = apps.filter { it.id !in config.hidden && it.name.contains(search, true) }
+                              .let { l -> if (config.newestFirst) l.sortedByDescending { it.installed } else l }
+                          items(shown, key = { it.id }) { Icon(it, config.labels) }
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Виджеты, темы и настройки
+        run: |
+          cat > app/src/main/java/com/platinum/launcher/Extras.kt <<'EOF'
+          package com.platinum.launcher
+
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.os.BatteryManager
+          import android.provider.Settings
+          import androidx.compose.animation.core.animateFloatAsState
+          import androidx.compose.animation.core.tween
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.alpha
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.delay
+
+          class Theme(val title: String, val accent: Color, val panel: Color)
+
+          val themes = listOf(
+              Theme("Platinum", Color(0xFFE5E4E2), Color(0xE62A2C31)),
+              Theme("Obsidian", Color(0xFFBFC3CC), Color(0xF2000000)),
+              Theme("Purple Glass", Color(0xFFC3A6FF), Color(0xE624163D)),
+              Theme("Ice Blue", Color(0xFFA8DCFF), Color(0xE6102638))
+          )
+
+          class Config(context: Context) {
+              private val p = context.getSharedPreferences("platinum", Context.MODE_PRIVATE)
+              var theme by mutableStateOf(p.getInt("theme", 0))
+                  private set
+              var columns by mutableStateOf(p.getInt("columns", 4))
+                  private set
+              var labels by mutableStateOf(p.getBoolean("labels", true))
+                  private set
+              var newestFirst by mutableStateOf(p.getBoolean("newest", false))
+                  private set
+              var hidden by mutableStateOf(p.getStringSet("hidden", emptySet())!!.toSet())
+                  private set
+              var note by mutableStateOf(p.getString("note", "")!!)
+                  private set
+              var welcomed by mutableStateOf(p.getBoolean("welcomed", false))
+                  private set
+
+              val style get() = themes[theme]
+
+              fun chooseTheme(v: Int) { theme = v; p.edit().putInt("theme", v).apply() }
+              fun chooseColumns(v: Int) { columns = v; p.edit().putInt("columns", v).apply() }
+              fun showLabels(v: Boolean) { labels = v; p.edit().putBoolean("labels", v).apply() }
+              fun sortNewest(v: Boolean) { newestFirst = v; p.edit().putBoolean("newest", v).apply() }
+              fun hide(id: String) { hidden = hidden + id; p.edit().putStringSet("hidden", hidden).apply() }
+              fun unhideAll() { hidden = emptySet(); p.edit().remove("hidden").apply() }
+              fun writeNote(v: String) { note = v; p.edit().putString("note", v).apply() }
+              fun finishWelcome() { welcomed = true; p.edit().putBoolean("welcomed", true).apply() }
+          }
+
+          @Composable
+          fun Glass(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+              Column(
+                  modifier.background(Color.Black.copy(alpha = .4f), RoundedCornerShape(28.dp))
+                      .border(1.dp, Color.White.copy(alpha = .15f), RoundedCornerShape(28.dp))
+                      .padding(16.dp),
+                  content = content
+              )
+          }
+
+          @Composable
+          fun Widgets(config: Config) {
+              val context = LocalContext.current
+              var battery by remember { mutableStateOf(0) }
+              var editing by remember { mutableStateOf(false) }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      val i = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      val level = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) ?: 0
+                      val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                      battery = level * 100 / scale
+                      delay(30_000)
+                  }
+              }
+              Row(Modifier.fillMaxWidth().height(120.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                  Glass(Modifier.weight(1f).fillMaxHeight()) {
+                      Text("Батарея", color = Color.White)
+                      Text("$battery%", color = config.style.accent, fontSize = 36.sp)
+                      LinearProgressIndicator(progress = { battery / 100f }, color = config.style.accent)
+                  }
+                  Glass(Modifier.weight(1f).fillMaxHeight().clickable { editing = true }) {
+                      Text("Заметка", color = config.style.accent)
+                      Text(config.note.ifEmpty { "Нажмите, чтобы написать" }, color = Color.White, maxLines = 3)
+                  }
+              }
+              if (editing) AlertDialog(
+                  onDismissRequest = { editing = false },
+                  confirmButton = { TextButton(onClick = { editing = false }) { Text("Готово") } },
+                  title = { Text("Заметка") },
+                  text = { OutlinedTextField(config.note, config::writeNote) }
+              )
+          }
+
+          @Composable
+          fun QuickControls(config: Config) {
+              val context = LocalContext.current
+              var torch by remember { mutableStateOf(false) }
+              val camera = remember { context.getSystemService(CameraManager::class.java) }
+              DisposableEffect(Unit) {
+                  val callback = object : CameraManager.TorchCallback() {
+                      override fun onTorchModeChanged(cameraId: String, enabled: Boolean) { torch = enabled }
+                  }
+                  camera.registerTorchCallback(callback, null)
+                  onDispose { camera.unregisterTorchCallback(callback) }
+              }
+              fun open(action: String) { runCatching { context.startActivity(Intent(action)) } }
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                  TextButton(onClick = { open(Settings.ACTION_WIFI_SETTINGS) }) {
+                      Text("Wi-Fi", color = Color.White)
+                  }
+                  TextButton(onClick = { open(Settings.ACTION_BLUETOOTH_SETTINGS) }) {
+                      Text("Bluetooth", color = Color.White)
+                  }
+                  TextButton(onClick = {
+                      runCatching {
+                          val id = camera.cameraIdList.first {
+                              camera.getCameraCharacteristics(it)
+                                  .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                          }
+                          camera.setTorchMode(id, !torch)
+                      }
+                  }) { Text("Фонарик", color = if (torch) config.style.accent else Color.White) }
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun SettingsSheet(config: Config, onShell: () -> Unit, onClose: () -> Unit) {
+              ModalBottomSheet(onDismissRequest = onClose) {
+                  Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Text("Настройки PLATINUM", fontSize = 22.sp)
+                      Text("Тема: " + config.style.title)
+                      Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                          themes.forEachIndexed { i, t ->
+                              Box(Modifier.size(44.dp).background(t.accent, CircleShape)
+                                  .border(if (i == config.theme) 4.dp else 0.dp, Color(0xFF6650A4), CircleShape)
+                                  .clickable { config.chooseTheme(i) })
+                          }
+                      }
+                      Text("Колонок в меню")
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          listOf(4, 5, 6).forEach { n ->
+                              FilterChip(n == config.columns, { config.chooseColumns(n) }, { Text(n.toString()) })
+                          }
+                      }
+                      Toggle("Названия приложений", config.labels, config::showLabels)
+                      Toggle("Сначала новые", config.newestFirst, config::sortNewest)
+                      TextButton(onClick = config::unhideAll) { Text("Показать скрытые приложения") }
+                      Button(onClick = onShell) { Text("Выбрать оболочку") }
+                  }
+              }
+          }
+
+          @Composable
+          private fun Toggle(title: String, value: Boolean, onChange: (Boolean) -> Unit) {
+              Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                  Text(title, Modifier.weight(1f))
+                  Switch(value, onChange)
+              }
+          }
+
+          @Composable
+          fun Welcome(onDone: () -> Unit) {
+              var visible by remember { mutableStateOf(false) }
+              val fade by animateFloatAsState(if (visible) 1f else 0f, tween(1500), label = "logo")
+              LaunchedEffect(Unit) { visible = true; delay(2800); onDone() }
+              Column(
+                  Modifier.fillMaxSize().background(Color.Black),
+                  Arrangement.Center, Alignment.CenterHorizontally
+              ) {
+                  Text("PLATINUM", Modifier.alpha(fade), Color(0xFFE5E4E2),
+                      fontSize = 40.sp, letterSpacing = 8.sp)
+                  Text("BEYOND THE ORDINARY.", Modifier.alpha(fade), Color.Gray,
+                      fontSize = 12.sp, letterSpacing = 3.sp)
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PLATINUM-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
